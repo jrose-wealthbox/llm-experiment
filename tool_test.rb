@@ -3,10 +3,13 @@
 #   Terminal 1:  bundle exec puma config.ru -p 9292
 #   Terminal 2:  bundle exec ruby tool_test.rb
 #
-# Demonstrates the three MCP capability families against math_server:
+# Demonstrates the three MCP capability families against math_server, plus
+# a stateful CRUD demo against accounts_server:
 #   1. Tools     — AddTool (in-process) plus multiply/divide (over MCP)
 #   2. Resources — math://pi, math://e, math://tau, math://phi
 #   3. Prompts   — solve_step_by_step, explain_constant
+#   4. Accounts  — get/list/create users and accounts (separate MCP server,
+#                  spawned over stdio so no second HTTP port is needed)
 
 require "ruby_llm"
 require "ruby_llm/mcp"
@@ -44,11 +47,26 @@ mcp_client = RubyLLM::MCP.client(
   config: { url: MCP_URL }
 )
 
+# Spawned as a child process over stdio rather than mounted in config.ru --
+# keeps the math_server HTTP setup untouched and avoids a second Puma port.
+# The transport difference is invisible at the chat layer: same Tool shape.
+accounts_client = RubyLLM::MCP.client(
+  name: "accounts_server",
+  transport_type: :stdio,
+  config: {
+    command: "bundle",
+    args: ["exec", "ruby", File.expand_path("accounts_server.rb", __dir__)]
+  }
+)
+
 begin
   puts "Connected to math_server. Server exposes:"
   puts "  tools:     #{mcp_client.tools.map(&:name).join(", ")}"
   puts "  resources: #{mcp_client.resources.map(&:name).join(", ")}"
   puts "  prompts:   #{mcp_client.prompts.map(&:name).join(", ")}"
+  puts
+  puts "Connected to accounts_server. Server exposes:"
+  puts "  tools:     #{accounts_client.tools.map(&:name).join(", ")}"
   puts
 
   # ── Demo 1: tools ───────────────────────────────────────────────────────────
@@ -111,6 +129,39 @@ begin
     mcp_client.prompt("explain_constant"),
     arguments: { name: "tau" }
   ).content}\n\n"
+
+  # ── Demo 4: accounts_server (stateful CRUD) ─────────────────────────────────
+  #
+  # All turns share one chat so conversation history carries forward -- the
+  # "open a checking account for Dave" turn relies on the model remembering
+  # the user_id returned by the prior create_user call. That stateful chain
+  # is the point of this demo; one-shot questions wouldn't exercise it.
+  puts "═══════ Demo 4: accounts_server CRUD ═══════"
+  accounts_chat = RubyLLM.chat(model: MODEL, provider: :ollama, assume_model_exists: true)
+  accounts_chat.with_tools(*accounts_client.tools)
+
+  account_prompts = [
+    # Read path: single record, list-by-foreign-key, single record by other id.
+    "Look up user 1 and tell me their full name and SSN.",
+    "List every account belonging to user 2, and sum their balances.",
+    "What's the balance on account 303, and which user owns it?",
+
+    # Write path: create then chain. The follow-up depends on remembering the
+    # new user_id from the previous turn's tool response.
+    "Create a new user: first name 'Dave', last name 'Davis', SSN '444-44-4444'.",
+    "Now open a Checking account for Dave with an opening balance of $1000.",
+
+    # Failure paths: each maps to a distinct `error: true` branch in the server.
+    "Try to create another user with SSN '444-44-4444' -- we expect the uniqueness check to reject it.",
+    "Try to open an account for user_id 999 -- we expect the foreign-key check to reject it."
+  ]
+
+  account_prompts.each_with_index do |prompt, i|
+    puts "--- Accounts turn #{i} ---"
+    puts "Asking: #{prompt}\n\n"
+    puts "Model response: #{accounts_chat.ask(prompt).content}\n\n"
+  end
 ensure
   mcp_client.stop
+  accounts_client.stop if defined?(accounts_client) && accounts_client
 end
